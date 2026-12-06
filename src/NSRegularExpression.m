@@ -232,7 +232,15 @@ static UBool enumerateFindProgressCallback(const void *context, int64_t matchInd
         return;
     }
 
-    URegularExpression *regexp = (URegularExpression *)_internal;
+    // a copy of the compiled expression for this call: the text, region and match state are the matcher's, and an
+    // expression is used from several threads at once (SwiftLint's rules share theirs), which macOS allows
+    UErrorCode cloneError = U_ZERO_ERROR;
+    URegularExpression *regexp = uregex_clone((const URegularExpression *)_internal, &cloneError);
+    if (U_FAILURE(cloneError))
+    {
+        DEBUG_LOG("ICU failure %s (%d)", u_errorName(cloneError), (int)cloneError);
+        return;
+    }
     const UChar *text = CFStringGetCharactersPtr((CFStringRef)string);
     NSUInteger captureGroups = [self numberOfCaptureGroups];
     int32_t len = (int32_t)[string length];
@@ -356,6 +364,7 @@ static UBool enumerateFindProgressCallback(const void *context, int64_t matchInd
         }
     }
     
+    uregex_close(regexp);
     if (needsFree)
     {
         free((UChar *)text);
