@@ -6,6 +6,7 @@
 //
 
 #import "NSValueInternal.h"
+#include "CFOnce.h"
 #import <Foundation/NSObjCRuntime.h>
 #import "NSObjectInternal.h"
 #import "NSExternals.h"
@@ -29,19 +30,19 @@ static NSValue *_NSNewValue(void *value, const char *type);
     if (self == [NSNumber class])
     {
         static NSPlaceholderNumber *placeholder = nil;
-        static dispatch_once_t once = 0L;
-        dispatch_once(&once, ^{
+        static __CFOnceToken once = 0L;
+        CF_ONCE_BEGIN(once)
             placeholder = [NSPlaceholderNumber allocWithZone:zone];
-        });
+        CF_ONCE_END(once);
         return (NSNumber *)placeholder;
     }
     else if (self == [NSValue class])
     {
         static NSPlaceholderValue *placeholder = nil;
-        static dispatch_once_t once = 0L;
-        dispatch_once(&once, ^{
+        static __CFOnceToken once = 0L;
+        CF_ONCE_BEGIN(once)
             placeholder = [NSPlaceholderValue allocWithZone:zone];
-        });
+        CF_ONCE_END(once);
         return (NSValue *)placeholder;
     }
     else
@@ -198,10 +199,10 @@ static inline NSValue *createValue(void *value, const char *type, NSUInteger siz
 {
     NSConcreteValue *obj = NSAllocateObject([NSConcreteValue class], size, NULL);
     obj->_specialFlags = flags;
-    static dispatch_once_t once = 0L;
+    static __CFOnceToken once = 0L;
     static CFMutableSetRef typeInfoCache = NULL;
     static OSSpinLock lock = OS_SPINLOCK_INIT;
-    dispatch_once(&once, ^{
+    CF_ONCE_BEGIN(once)
             CFSetCallBacks callbacks = {
                 0,
                 NULL,
@@ -211,7 +212,7 @@ static inline NSValue *createValue(void *value, const char *type, NSUInteger siz
                 (CFSetHashCallBack)&NSTypeInfoHash
             };
             typeInfoCache = CFSetCreateMutable(kCFAllocatorDefault, 0, &callbacks);
-        });
+        CF_ONCE_END(once);
     NSValueTypeInfo tempInfo = {
         .name = type
     };
@@ -316,13 +317,13 @@ static NSValue *_NSNewValue(void *value, const char *type)
     else if (strcmp(type, NSEDGEINSETS_64) == 0)
     {
 #if __LP64__
-        flags = NSEdgeInsetsType;
+        flags = NSEDGEINSETS_SPECIAL;
 #endif
     }
     else if (strcmp(type, NSEDGEINSETS_32) == 0)
     {
 #if !__LP64__
-        flags = NSEdgeInsetsType;
+        flags = NSEDGEINSETS_SPECIAL;
 #endif
     }
     else if (strcmp(type, UIOFFSET_32) == 0)
@@ -401,6 +402,9 @@ static id newDecodedValue(NSCoder *aCoder)
 #endif
                 return createValue((uint8_t *)&transform, @encode(CGAffineTransform), sizeof(CGAffineTransform), flags);
             }
+#ifndef __arm__
+            case NSMacEdgeInsetsType:
+#endif
             case NSEdgeInsetsType:
             case NSEdgeType: { // probably good enough
 #ifdef __arm__
@@ -568,6 +572,28 @@ static id newDecodedValue(NSCoder *aCoder)
     return ptr;
 }
 
+// Equal values must hash alike whichever class holds them, so the hash is a function of the value's bytes only.
+static NSUInteger _NSValueHashBytes(const char *bytes, NSUInteger size)
+{
+    NSUInteger ret = 0;
+    for (NSUInteger i = 0; i < size; i++)
+    {
+        ret = (ret << 8) + bytes[i] + ret;
+    }
+    return ret;
+}
+
+- (NSUInteger)hash
+{
+    NSUInteger size = 0;
+    NSGetSizeAndAlignment([self objCType], &size, NULL);
+    void *buffer = calloc(1, size);
+    [self getValue:buffer];
+    NSUInteger ret = _NSValueHashBytes(buffer, size);
+    free(buffer);
+    return ret;
+}
+
 - (BOOL)isEqual:(id)value
 {
     if (self == value)
@@ -591,12 +617,16 @@ static id newDecodedValue(NSCoder *aCoder)
     if (self != value)
     {
         const char *type = [self objCType];
+        if (value == nil || strcmp(type, [value objCType]) != 0)
+        {
+            return NO;
+        }
         NSUInteger sz = 0;
         NSGetSizeAndAlignment(type, &sz, NULL);
-        void *v1 = malloc(sz);
-        void *v2 = malloc(sz);
+        void *v1 = calloc(1, sz);
+        void *v2 = calloc(1, sz);
         [self getValue:v1];
-        [self getValue:v2];
+        [value getValue:v2];
         equal = memcmp(v1, v2, sz) == 0;
         free(v1);
         free(v2);
@@ -725,6 +755,9 @@ static id newDecodedValue(NSCoder *aCoder)
 #endif
                 break;
             }
+#ifndef __arm__
+            case NSMacEdgeInsetsType:
+#endif
             case NSEdgeInsetsType:
             case NSEdgeType: {
 #ifdef __arm__
@@ -795,19 +828,12 @@ static uint8_t charHalfToAscii(uint8_t in)
 
 - (NSUInteger)hash
 {
-    const char *valPtr = [self _value];
-    int size = typeInfo->size;
-    NSUInteger ret = 0;
-    for (int i = 0; i < size; i++)
-    {
-        ret = (ret << 8) + valPtr[i] + ret;
-    }
-    return ret;
+    return _NSValueHashBytes([self _value], typeInfo->size);
 }
 
 - (BOOL)isEqualToValue:(NSValue *)other
 {
-    if (strcmp([self objCType], [other objCType]) != 0)
+    if (other == nil || strcmp([self objCType], [other objCType]) != 0)
     {
         return NO;
     }

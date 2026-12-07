@@ -159,7 +159,9 @@ FOUNDATION_EXPORT NSFileAttributeKey const NSFileSystemFreeNodes;
 - (NSArray *)componentsToDisplayForPath:(NSString *)path;
 - (NSDirectoryEnumerator *)enumeratorAtPath:(NSString *)path;
 #if NS_BLOCKS_AVAILABLE
+#if __BLOCKS__
 - (NSDirectoryEnumerator *)enumeratorAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray *)keys options:(NSDirectoryEnumerationOptions)mask errorHandler:(BOOL (^)(NSURL *url, NSError *error))handler;
+#endif /* __BLOCKS__ */
 #endif
 - (NSArray *)subpathsAtPath:(NSString *)path;
 - (NSData *)contentsAtPath:(NSString *)path;
@@ -211,4 +213,44 @@ FOUNDATION_EXPORT NSFileAttributeKey const NSFileSystemFreeNodes;
 - (NSNumber *)fileOwnerAccountID;
 - (NSNumber *)fileGroupOwnerAccountID;
 
+@end
+
+
+@class NSFileVersion;
+
+typedef NS_OPTIONS(NSUInteger, NSFileManagerUnmountOptions) {
+    NSFileManagerUnmountAllPartitionsAndEjectDisk = 1UL << 0,
+    NSFileManagerUnmountWithoutUI = 1UL << 1,
+};
+
+typedef NS_ENUM(NSInteger, NSFileManagerResumeSyncBehavior) {
+    NSFileManagerResumeSyncBehaviorPreserveLocalChanges = 0,
+    NSFileManagerResumeSyncBehaviorAfterUploadWithFailOnConflict = 1,
+    NSFileManagerResumeSyncBehaviorDropLocalChanges = 2,
+};
+
+typedef NS_ENUM(NSInteger, NSFileManagerUploadLocalVersionConflictPolicy) {
+    NSFileManagerUploadConflictPolicyDefault = 0,
+    NSFileManagerUploadConflictPolicyFailOnConflict = 1,
+};
+
+@interface NSFileManager (NSFileManagerUbiquityAndVolumes)
+#if __BLOCKS__
+- (void)unmountVolumeAtURL:(NSURL *)url options:(NSFileManagerUnmountOptions)mask completionHandler:(void (^)(NSError *errorOrNil))completionHandler;
+#endif /* __BLOCKS__ */
+#if __BLOCKS__
+- (void)pauseSyncForUbiquitousItemAtURL:(NSURL *)url completionHandler:(void (^)(NSError *error))completionHandler;
+#endif /* __BLOCKS__ */
+#if __BLOCKS__
+- (void)resumeSyncForUbiquitousItemAtURL:(NSURL *)url withBehavior:(NSFileManagerResumeSyncBehavior)behavior completionHandler:(void (^)(NSError *error))completionHandler;
+#endif /* __BLOCKS__ */
+#if __BLOCKS__
+- (void)fetchLatestRemoteVersionOfItemAtURL:(NSURL *)url completionHandler:(void (^)(NSFileVersion *latestRemoteVersion, NSError *error))completionHandler;
+#endif /* __BLOCKS__ */
+#if __BLOCKS__
+- (void)uploadLocalVersionOfUbiquitousItemAtURL:(NSURL *)url withConflictResolutionPolicy:(NSFileManagerUploadLocalVersionConflictPolicy)conflictResolutionPolicy completionHandler:(void (^)(NSFileVersion *uploadedVersion, NSError *error))completionHandler;
+#endif /* __BLOCKS__ */
+#if __BLOCKS__
+- (void)getFileProviderServicesForItemAtURL:(NSURL *)url completionHandler:(void (^)(NSDictionary *services, NSError *error))completionHandler;
+#endif /* __BLOCKS__ */
 @end

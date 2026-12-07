@@ -124,6 +124,7 @@ static Method NSKeyValueMethodForPattern(Class cls, const char* pattern, const c
             break; \
         case _C_CHR: \
             imp = (IMP)&PREFIX ## Char ## SUFFIX; \
+            break; \
         case _C_UCHR: \
             imp = (IMP)&PREFIX ## UnsignedChar ## SUFFIX; \
             break; \
@@ -874,6 +875,8 @@ static NSUInteger __NSSetupKeyBuffer(const char *prefix, NSString *key, const ch
     free(keyStr);
     return setter;
 }
+
+static Ivar __NSKeyValueIvarForPattern(Class cls, NSString *key, char *keyStr, NSUInteger prefixLen);
 
 + (NSKeyValueSetter*)_createValuePrimitiveSetterWithContainerClassID:(Class)cls key:(NSString *)key
 {

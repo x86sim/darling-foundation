@@ -5,7 +5,12 @@
 //  Copyright (c) 2014 Apportable. All rights reserved.
 //
 
+#if !DARLING_NO_LIBDISPATCH
 #import <dispatch/dispatch.h>
+#ifndef NSEC_PER_SEC
+#define NSEC_PER_SEC 1000000000ull
+#endif
+#endif
 #import <dirent.h>
 #import <errno.h>
 #import <math.h>
@@ -27,6 +32,7 @@
 #import <Foundation/NSSet.h>
 #import <Foundation/NSException.h>
 #import <Foundation/NSPathUtilities.h>
+#import <Foundation/NSProcessInfo.h>
 #import <Foundation/FoundationErrors.h>
 
 #import "NSDirectoryEnumerator.h"
@@ -218,7 +224,9 @@ static void initializeDirectories(NSMutableSet *paths, NSSearchPathDirectory dir
 
 - (BOOL)fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory
 {
-    if (path == nil)
+    // An empty path names no file: macOS answers NO, it does not raise as forming its file system
+    // representation would (tests/file-url-empty-path.m).
+    if (path == nil || [path length] == 0)
     {
         return NO;
     }
@@ -463,9 +471,7 @@ static inline BOOL _NSFileAccessibleForMode(NSString *path, int mode)
         {
             if (error)
             {
-                *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{
-                    NSLocalizedDescriptionKey: [NSString stringWithUTF8String:strerror(errno)]
-                }];
+                *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:[NSDictionary dictionaryWithObjects:(id[]){ [NSString stringWithUTF8String:strerror(errno)] } forKeys:(id[]){ NSLocalizedDescriptionKey } count:1]];
             }
             return urls;
         }
@@ -482,19 +488,19 @@ static inline BOOL _NSFileAccessibleForMode(NSString *path, int mode)
             }
             else if ([key isEqualToString:NSURLIsRegularFileKey])
             {
-                value = [(S_ISREG(s.st_mode) ? @YES : @NO) retain];
+                value = [(S_ISREG(s.st_mode) ? [NSNumber numberWithBool:YES] : [NSNumber numberWithBool:NO]) retain];
             }
             else if ([key isEqualToString:NSURLIsDirectoryKey])
             {
-                value = [(S_ISDIR(s.st_mode) ? @YES : @NO) retain];
+                value = [(S_ISDIR(s.st_mode) ? [NSNumber numberWithBool:YES] : [NSNumber numberWithBool:NO]) retain];
             }
             else if ([key isEqualToString:NSURLIsSymbolicLinkKey])
             {
-                value = [(S_ISLNK(s.st_mode) ? @YES : @NO) retain];
+                value = [(S_ISLNK(s.st_mode) ? [NSNumber numberWithBool:YES] : [NSNumber numberWithBool:NO]) retain];
             }
             else if ([key isEqualToString:NSURLIsVolumeKey])
             {
-                value = [@NO retain]; // is this even possible?
+                value = [[NSNumber numberWithBool:NO] retain]; // is this even possible?
             }
             else if ([key isEqualToString:NSURLIsUserImmutableKey])
             {
@@ -655,10 +661,10 @@ static NSString *_NSTrashPathForItem(NSString *item, BOOL create, int *outErrno)
 static NSError *_NSTrashUnavailableError(int err, NSURL *item)
 {
     NSMutableDictionary *info = [NSMutableDictionary dictionary];
-    info[NSUnderlyingErrorKey] = [NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil];
+    [info setObject:[NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil] forKeyedSubscript:NSUnderlyingErrorKey];
     if (item != nil)
     {
-        info[NSURLErrorKey] = item;
+        [info setObject:item forKeyedSubscript:NSURLErrorKey];
     }
     return [NSError errorWithDomain:NSCocoaErrorDomain code:NSFeatureUnsupportedError userInfo:info];
 }
@@ -668,9 +674,9 @@ static NSError *_NSTrashUnavailableError(int err, NSURL *item)
     {
         if (!(domainMask & NSUserDomainMask))
         {
-            return @[];
+            return [NSArray array];
         }
-        return @[ [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@".Trash"] isDirectory:YES] ];
+        return [NSArray arrayWithObjects:(id[]){ [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@".Trash"] isDirectory:YES] } count:1];
     }
     NSArray *pathsForDirectory = NSSearchPathForDirectoriesInDomains(directory, domainMask, YES);
     NSMutableArray *urls = [NSMutableArray arrayWithCapacity:[pathsForDirectory count]];
@@ -681,6 +687,111 @@ static NSError *_NSTrashUnavailableError(int err, NSURL *item)
     }
 
     return [[urls copy] autorelease];
+}
+
+// The directory for the temporary items of the user on a volume other than the one of the temporary directory:
+// <mount point>/.TemporaryItems/folders.<uid>/TemporaryItems, made with the modes macOS gives them (.TemporaryItems
+// like .Trashes, anyone may add their own directory, nobody may list others'). nil if the volume does not allow it.
+static NSString *_NSTemporaryItemsDirectoryOnVolume(const char *mountPoint)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/.TemporaryItems", mountPoint);
+    if (mkdir(path, 01333) == 0)
+    {
+        chmod(path, 01333); // mkdir's mode is reduced by the umask
+    }
+    else if (errno != EEXIST)
+    {
+        return nil;
+    }
+    snprintf(path, sizeof(path), "%s/.TemporaryItems/folders.%u", mountPoint, getuid());
+    if (mkdir(path, 0700) != 0 && errno != EEXIST)
+    {
+        return nil;
+    }
+    snprintf(path, sizeof(path), "%s/.TemporaryItems/folders.%u/TemporaryItems", mountPoint, getuid());
+    if (mkdir(path, 0700) != 0 && errno != EEXIST)
+    {
+        return nil;
+    }
+    return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:path length:strlen(path)];
+}
+
+// NSItemReplacementDirectory: a directory of its own, in which an item is written before it replaces another. It is
+// in the temporary directory's TemporaryItems, or on the volume of the item if that is another one and has room for
+// it (so that putting the item in its place is a rename), and is named "(A Document Being Saved By <process>)", then
+// with " 2", " 3" and so on after the process name, the first of them that is not taken. Nothing removes it.
+//
+// QUIRK: the directory is made whatever `create` says (the name is only free once it is made). Not documented.
+// Evidence: black-box observation of -URLForDirectory:inDomain:appropriateForURL:create:error: on macOS 10.14.4 and
+// 26.7.3 (tier 2). Where the two differ this follows 10.14.4: the names (26.7.3 has NSIRD_<process>_<6 random
+// characters> and mode 0700 for the directory), and no error for a domain mask other than exactly the user's (also
+// the user's with another domain), a nil or empty item (26.7.3 gives NSFileReadUnknownError). The item itself need not exist, nor be a file URL, but its parent
+// directory must (NSFileNoSuchFileError otherwise).
+// Test: filemanager-item-replacement-directory.
+static NSURL *_NSItemReplacementDirectoryForItem(NSURL *item, NSError **error)
+{
+    if (![item isKindOfClass:[NSURL class]])
+    {
+        return nil;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *temporary = NSTemporaryDirectory();
+    NSString *base = nil;
+
+    if ([item isFileURL])
+    {
+        NSString *path = [item path];
+        if ([path length] == 0)
+        {
+            return nil;
+        }
+        NSString *parent = [path stringByDeletingLastPathComponent];
+        struct statfs itemVolume, temporaryVolume;
+        if (statfs([([parent length] ? parent : @".") fileSystemRepresentation], &itemVolume) != 0)
+        {
+            if (error)
+            {
+                *error = _NSCocoaErrorForErrno(errno, path, NO);
+            }
+            return nil;
+        }
+        if (statfs([temporary fileSystemRepresentation], &temporaryVolume) != 0
+            || memcmp(&itemVolume.f_fsid, &temporaryVolume.f_fsid, sizeof(fsid_t)) != 0)
+        {
+            base = _NSTemporaryItemsDirectoryOnVolume(itemVolume.f_mntonname);
+        }
+    }
+    if (base == nil)
+    {
+        base = [temporary stringByAppendingPathComponent:@"TemporaryItems"];
+        if (![fm createDirectoryAtPath:base withIntermediateDirectories:YES
+                            attributes:[NSDictionary dictionaryWithObjects:(id[]){ [NSNumber numberWithInt:0700] } forKeys:(id[]){ NSFilePosixPermissions } count:1] error:error])
+        {
+            return nil;
+        }
+    }
+
+    NSString *process = [[NSProcessInfo processInfo] processName];
+    for (unsigned number = 1;; number++)
+    {
+        NSString *name = number == 1 ? [NSString stringWithFormat:@"(A Document Being Saved By %@)", process]
+                                     : [NSString stringWithFormat:@"(A Document Being Saved By %@ %u)", process, number];
+        NSString *path = [base stringByAppendingPathComponent:name];
+        if (mkdir([path fileSystemRepresentation], 0755) == 0)
+        {
+            chmod([path fileSystemRepresentation], 0755); // mkdir's mode is reduced by the umask
+            return [NSURL fileURLWithPath:path isDirectory:YES];
+        }
+        if (errno != EEXIST)
+        {
+            if (error)
+            {
+                *error = _NSCocoaErrorForErrno(errno, path, NO);
+            }
+            return nil;
+        }
+    }
 }
 
 - (NSURL *)URLForDirectory:(NSSearchPathDirectory)directory inDomain:(NSSearchPathDomainMask)domain appropriateForURL:(NSURL *)url create:(BOOL)shouldCreate error:(NSError **)error
@@ -698,6 +809,11 @@ static NSError *_NSTrashUnavailableError(int err, NSURL *item)
             return nil;
         }
         return [NSURL fileURLWithPath:trash isDirectory:YES];
+    }
+
+    if (directory == NSItemReplacementDirectory)
+    {
+        return domain == NSUserDomainMask ? _NSItemReplacementDirectoryForItem(url, error) : nil;
     }
 
     // how is appropriateForURL come into play? it does not seem to be used...
@@ -735,9 +851,9 @@ static NSError *_NSTrashUnavailableError(int err, NSURL *item)
 - (BOOL)createDirectoryAtURL:(NSURL *)url withIntermediateDirectories:(BOOL)createIntermediates attributes:(NSDictionary *)attributes error:(NSError **)error
 {
     mode_t mode = 0777;
-    if (attributes[NSFilePosixPermissions])
+    if ([attributes objectForKey:NSFilePosixPermissions])
     {
-        mode = [attributes[NSFilePosixPermissions] intValue];
+        mode = [[attributes objectForKey:NSFilePosixPermissions] intValue];
     }
 
     // NSFileOwnerAccountName
@@ -813,7 +929,7 @@ static NSError *_NSTrashUnavailableError(int err, NSURL *item)
         if (error) {
             *error = [NSError errorWithDomain: NSCocoaErrorDomain
                                          code: NSFileReadUnknownError
-                                     userInfo: path != nil ? @{ NSFilePathErrorKey: path } : nil];
+                                     userInfo: path != nil ? [NSDictionary dictionaryWithObjects:(id[]){ path } forKeys:(id[]){ NSFilePathErrorKey } count:1] : nil];
         }
         return nil;
     }
@@ -881,7 +997,7 @@ static NSError *_NSErrorWithFilePathAndErrno(id path, int code)
 {
     NSString *pathKey = [path isKindOfClass:[NSURL class]] ? NSURLErrorKey : NSFilePathErrorKey;
     NSError *underlyingError = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
-    NSDictionary *userInfo = path ? @{ pathKey: path, NSUnderlyingErrorKey: underlyingError } : @{ NSUnderlyingErrorKey: underlyingError };
+    NSDictionary *userInfo = path ? [NSDictionary dictionaryWithObjects:(id[]){ path, underlyingError } forKeys:(id[]){ pathKey, NSUnderlyingErrorKey } count:2] : [NSDictionary dictionaryWithObjects:(id[]){ underlyingError } forKeys:(id[]){ NSUnderlyingErrorKey } count:1];
     
     return [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:userInfo];
 }
@@ -972,9 +1088,7 @@ static NSError *_NSErrorWithFilePathAndErrno(id path, int code)
     {
         if (error)
         {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:-1 userInfo:@{
-                NSLocalizedDescriptionKey: @"file not found"
-            }];
+            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:-1 userInfo:[NSDictionary dictionaryWithObjects:(id[]){ @"file not found" } forKeys:(id[]){ NSLocalizedDescriptionKey } count:1]];
         }
         return nil;
     }
@@ -984,9 +1098,7 @@ static NSError *_NSErrorWithFilePathAndErrno(id path, int code)
     {
         if (error)
         {
-            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{
-                NSLocalizedDescriptionKey: [NSString stringWithUTF8String:strerror(errno)]
-            }];
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:[NSDictionary dictionaryWithObjects:(id[]){ [NSString stringWithUTF8String:strerror(errno)] } forKeys:(id[]){ NSLocalizedDescriptionKey } count:1]];
         }
         return nil;
     }
@@ -1188,7 +1300,7 @@ static BOOL __NSLegacyCopyFailed(NSFileManager *fm, id handler, NSString *path, 
     {
         return NO;
     }
-    return [handler fileManager:fm shouldProceedAfterError:@{ @"Path": path, @"Error": text }];
+    return [handler fileManager:fm shouldProceedAfterError:[NSDictionary dictionaryWithObjects:(id[]){ path, text } forKeys:(id[]){ @"Path", @"Error" } count:2]];
 }
 
 // Returns whether the copy should go on (YES also when the handler approved an error).
@@ -1302,6 +1414,7 @@ static BOOL __NSLegacyCopyItem(NSFileManager *fm, NSString *src, NSString *dest,
     return [[NSAllDescendantPathsEnumerator newWithPath:path prepend:nil attributes:nil cross:YES depth:1] autorelease];
 }
 
+#if __BLOCKS__
 - (NSDirectoryEnumerator *)enumeratorAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray *)keys options:(NSDirectoryEnumerationOptions)mask errorHandler:(BOOL (^)(NSURL *url, NSError *error))handler
 {
     if (url == nil)
@@ -1311,6 +1424,7 @@ static BOOL __NSLegacyCopyItem(NSFileManager *fm, NSString *src, NSString *dest,
     }
     return [[[NSURLDirectoryEnumerator alloc] initWithURL:url includingPropertiesForKeys:keys options:mask errorHandler:handler] autorelease];
 }
+#endif /* __BLOCKS__ */
 
 - (NSArray *)subpathsAtPath:(NSString *)path
 {
@@ -1707,9 +1821,7 @@ static BOOL _NSFileContentsEqual(const char *a, const char *b)
         // A missing new item is reported as a generic write error rather than as "no such file".
         if (error)
         {
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:@{
-                NSFilePathErrorKey: replacement
-            }];
+            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:[NSDictionary dictionaryWithObjects:(id[]){ replacement } forKeys:(id[]){ NSFilePathErrorKey } count:1]];
         }
         return NO;
     }
@@ -1815,7 +1927,7 @@ static BOOL _NSFileContentsEqual(const char *a, const char *b)
         if (error)
         {
             *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnsupportedSchemeError
-                                     userInfo:url ? @{ NSURLErrorKey: url } : nil];
+                                     userInfo:url ? [NSDictionary dictionaryWithObjects:(id[]){ url } forKeys:(id[]){ NSURLErrorKey } count:1] : nil];
         }
         return NO;
     }

@@ -29,13 +29,17 @@
 #import "NSExternals.h"
 #import "CFInternal.h"
 #import <pthread.h>
+#if !DARLING_NO_LIBDISPATCH
 #import <dispatch/dispatch.h>
+#endif
 #import <libkern/OSAtomic.h>
 #import <Foundation/NSException.h>
 #import <Foundation/NSLock.h>
 #import <Foundation/NSIndexSet.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <os/lock.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 static void NSKVOForwardInvocation(id self, SEL _cmd, NSInvocation *invocation);
 static void NSKVONotifyingSetMethodImplementation(NSKVONotifyingInfo *notifyingInfo, SEL selector, IMP newImplementation, NSString *optionalKey);
@@ -47,9 +51,23 @@ static OSSpinLock _NSKVONotifyingInfoPropertyKeysSpinLock = OS_SPINLOCK_INIT;
 static OSSpinLock _NSKeyValueObservationInfoSpinLock = OS_SPINLOCK_INIT;
 static OSSpinLock _NSKeyValueObservationInfoCreationSpinLock = OS_SPINLOCK_INIT;
 static NSRecursiveLock *__NSKeyValueObserverRegisterationLock = nil;
-static dispatch_once_t __NSKeyValueObserverRegistrationLockCreationToken;
+static __CFOnceToken __NSKeyValueObserverRegistrationLockCreationToken;
 
 static const char *kOriginalImplementationMethodNamePrefix = "_original_";
+
+// The selector under which the original implementation of a setter that is not wrapped by one of the typed
+// replacement setters stays reachable. Setter names are not bounded, so the name is built on the heap.
+static SEL NSKVOOriginalImplementationSelector(SEL selector)
+{
+    char *name = NULL;
+    if (asprintf(&name, "%s%s", kOriginalImplementationMethodNamePrefix, sel_getName(selector)) < 0)
+    {
+        abort();
+    }
+    SEL result = sel_registerName(name);
+    free(name);
+    return result;
+}
 
 static pthread_key_t _NSKVOPthreadKey;
 
@@ -529,26 +547,34 @@ id __NSKeyValueRetainedObservationInfoForObject(NSObject *object, NSKeyValueCont
     OSSpinLockUnlock(&_NSKeyValueObservationInfoSpinLock);
     return observationInfo;
 }
+
+static void _NSKeyValueNotifyObserver(NSObject *observer, NSObject *observable, NSObject *originalObservable, NSString *keyPath, NSKeyValueChangeDetails detailsForDictionary, void *context, BOOL isPriorNotification);
 - (void)addObserver:(NSObject *)observer forProperty:(NSKeyValueProperty *)property options:(NSKeyValueObservingOptions)options context:(void *)context
 {
     NSString *keyPath = property.keyPath;
     if (options & NSKeyValueObservingOptionInitial)
     {
-        id newValue = nil;
-        if (options & NSKeyValueObservingOptionNew)
-        {
-            newValue = [self valueForKeyPath:keyPath];
-        }
-        if (newValue == nil)
-        {
-            newValue = [NSNull null];
-        }
         [__NSKeyValueObserverRegisterationLock unlock];
-        NSKeyValueChangeDetails changeDetails = {0};
-        changeDetails.kind = NSKeyValueChangeSetting;
-        changeDetails.newValue = newValue;
-        _NSKeyValueNotifyObserver(observer, self, nil, keyPath, changeDetails, context, NO);
-        [__NSKeyValueObserverRegisterationLock lock];
+        @try
+        {
+            id newValue = nil;
+            if (options & NSKeyValueObservingOptionNew)
+            {
+                newValue = [self valueForKeyPath:keyPath];
+            }
+            if (newValue == nil)
+            {
+                newValue = [NSNull null];
+            }
+            NSKeyValueChangeDetails changeDetails = {0};
+            changeDetails.kind = NSKeyValueChangeSetting;
+            changeDetails.newValue = newValue;
+            _NSKeyValueNotifyObserver(observer, self, nil, keyPath, changeDetails, context, NO);
+        }
+        @finally
+        {
+            [__NSKeyValueObserverRegisterationLock lock];
+        }
     }
     OSSpinLockLock(&_NSKeyValueObservationInfoCreationSpinLock);
     NSKeyValueObservationInfo *observationInfo = __NSKeyValueRetainedObservationInfoForObject(self, property.containerClass); 
@@ -594,15 +620,20 @@ static void _NSKeyValueNotifyObserver(NSObject *observer, NSObject *observable, 
 
 - (void)addObserver:(NSObject *)observer forKeyPath:(NSString *)keyPath options:(NSKeyValueObservingOptions)options context:(void *)context
 {
-    dispatch_once(&__NSKeyValueObserverRegistrationLockCreationToken, 
-    ^{
+    CF_ONCE_BEGIN(__NSKeyValueObserverRegistrationLockCreationToken)
         __NSKeyValueObserverRegisterationLock = [[NSRecursiveLock alloc] init];
-    });
+    CF_ONCE_END(__NSKeyValueObserverRegistrationLockCreationToken);
     [__NSKeyValueObserverRegisterationLock lock];
-    Class receiverRealClass = object_getClass(self);
-    NSKeyValueProperty *kvProperty = _NSKeyValuePropertyForIsaAndKeyPath(receiverRealClass, keyPath);
-    [self addObserver:observer forProperty:kvProperty options:options context:context];
-    [__NSKeyValueObserverRegisterationLock unlock];
+    @try
+    {
+        Class receiverRealClass = object_getClass(self);
+        NSKeyValueProperty *kvProperty = _NSKeyValuePropertyForIsaAndKeyPath(receiverRealClass, keyPath);
+        [self addObserver:observer forProperty:kvProperty options:options context:context];
+    }
+    @finally
+    {
+        [__NSKeyValueObserverRegisterationLock unlock];
+    }
 
 
 }
@@ -675,32 +706,44 @@ static void NSKeyValueRaiseUnregistered(NSObject *receiver, NSObject *observer, 
 - (void)removeObserver:(NSObject *)observer forKeyPath:(NSString *)keyPath context:(void *)context
 {
     [__NSKeyValueObserverRegisterationLock lock];
-    NSKeyValueProperty *property = _NSKeyValuePropertyForIsaAndKeyPath(object_getClass(self), keyPath);
-    NSKeyValueObservationInfo *observationInfo = [self observationInfo];
-    NSArray *observances = [observationInfo observances];
-    NSKeyValueObservance *observance = nil;
-    for (NSKeyValueObservance *ob in observances)
+    @try
     {
-        if ([ob.property isEqual:property] && [ob.observer isEqual:observer] && ob.context == context)
+        NSKeyValueProperty *property = _NSKeyValuePropertyForIsaAndKeyPath(object_getClass(self), keyPath);
+        NSKeyValueObservationInfo *observationInfo = [self observationInfo];
+        NSArray *observances = [observationInfo observances];
+        NSKeyValueObservance *observance = nil;
+        for (NSKeyValueObservance *ob in observances)
         {
-            observance = ob;  
-            break;
+            if ([ob.property isEqual:property] && [ob.observer isEqual:observer] && ob.context == context)
+            {
+                observance = ob;
+                break;
+            }
         }
+        if (observance == nil)
+        {
+            NSKeyValueRaiseUnregistered(self, observer, keyPath, context);
+        }
+        [self _removeObserver:observer forProperty:property optionalObservance:observance];
     }
-    if (observance == nil)
+    @finally
     {
-        NSKeyValueRaiseUnregistered(self, observer, keyPath, context);
+        [__NSKeyValueObserverRegisterationLock unlock];
     }
-    [self _removeObserver:observer forProperty:property optionalObservance:observance];
-    [__NSKeyValueObserverRegisterationLock unlock];
 }
 
 - (void)removeObserver:(NSObject *)observer forKeyPath:(NSString *)keyPath
 {
     [__NSKeyValueObserverRegisterationLock lock];
-    NSKeyValueProperty *property = _NSKeyValuePropertyForIsaAndKeyPath(object_getClass(self), keyPath);
-    [self _removeObserver:observer forProperty:property optionalObservance:nil];
-    [__NSKeyValueObserverRegisterationLock unlock];
+    @try
+    {
+        NSKeyValueProperty *property = _NSKeyValuePropertyForIsaAndKeyPath(object_getClass(self), keyPath);
+        [self _removeObserver:observer forProperty:property optionalObservance:nil];
+    }
+    @finally
+    {
+        [__NSKeyValueObserverRegisterationLock unlock];
+    }
 
 }
 static NSString *__NSKVOKeyForSelectorSlow(id self, SEL _cmd)
@@ -796,23 +839,28 @@ static void NSKVODeallocate(id self, SEL _cmd)
 
 - (void)addObserver:(NSObject *)observer toObjectsAtIndexes:(NSIndexSet *)indexes forKeyPath:(NSString *)keyPath options:(NSKeyValueObservingOptions)options context:(void *)context
 {
-    dispatch_once(&__NSKeyValueObserverRegistrationLockCreationToken, 
-    ^{
+    CF_ONCE_BEGIN(__NSKeyValueObserverRegistrationLockCreationToken)
         __NSKeyValueObserverRegisterationLock = [[NSRecursiveLock alloc] init];
-    });
+    CF_ONCE_END(__NSKeyValueObserverRegistrationLockCreationToken);
     NSUInteger index = [indexes firstIndex];
     if (index == NSNotFound)
     {
         return; //early bail. no need to lock if we're just going to unlock immediately
     }
     [__NSKeyValueObserverRegisterationLock lock];
-    while (index != NSNotFound)
+    @try
     {
-        NSKeyValueProperty *property = _NSKeyValuePropertyForIsaAndKeyPath(object_getClass(self[index]), keyPath);
-        [self[index] addObserver:observer forProperty:property options:options context:context];
-        index = [indexes indexGreaterThanIndex:index];
+        while (index != NSNotFound)
+        {
+            NSKeyValueProperty *property = _NSKeyValuePropertyForIsaAndKeyPath(object_getClass([self objectAtIndex:index]), keyPath);
+            [[self objectAtIndex:index] addObserver:observer forProperty:property options:options context:context];
+            index = [indexes indexGreaterThanIndex:index];
+        }
     }
-    [__NSKeyValueObserverRegisterationLock unlock];
+    @finally
+    {
+        [__NSKeyValueObserverRegisterationLock unlock];
+    }
 }
 
 - (void)removeObserver:(NSObject *)observer fromObjectsAtIndexes:(NSIndexSet *)indexes forKeyPath:(NSString *)keyPath
@@ -823,13 +871,19 @@ static void NSKVODeallocate(id self, SEL _cmd)
         return;
     }
     [__NSKeyValueObserverRegisterationLock lock];
-    while (index != NSNotFound)
+    @try
     {
-        NSKeyValueProperty *property = _NSKeyValuePropertyForIsaAndKeyPath(object_getClass(self[index]), keyPath);
-        [self[index] _removeObserver:observer forProperty:property optionalObservance:nil]; 
-        index = [indexes indexGreaterThanIndex:index];  // for some reason, this deregisters in the same order as it registers, instead of reverse order. 
+        while (index != NSNotFound)
+        {
+            NSKeyValueProperty *property = _NSKeyValuePropertyForIsaAndKeyPath(object_getClass([self objectAtIndex:index]), keyPath);
+            [[self objectAtIndex:index] _removeObserver:observer forProperty:property optionalObservance:nil];
+            index = [indexes indexGreaterThanIndex:index];  // for some reason, this deregisters in the same order as it registers, instead of reverse order.
+        }
     }
-    [__NSKeyValueObserverRegisterationLock unlock];
+    @finally
+    {
+        [__NSKeyValueObserverRegisterationLock unlock];
+    }
 }
 
 - (void)removeObserver:(NSObject *)observer fromObjectsAtIndexes:(NSIndexSet *)indexes forKeyPath:(NSString *)keyPath context:(void *)context
@@ -840,12 +894,18 @@ static void NSKVODeallocate(id self, SEL _cmd)
         return;
     }
     [__NSKeyValueObserverRegisterationLock lock];
-    while (index != NSNotFound)
+    @try
     {
-        [self[index] removeObserver:observer forKeyPath:keyPath context:context];
-        index = [indexes indexGreaterThanIndex:index];
+        while (index != NSNotFound)
+        {
+            [[self objectAtIndex:index] removeObserver:observer forKeyPath:keyPath context:context];
+            index = [indexes indexGreaterThanIndex:index];
+        }
     }
-    [__NSKeyValueObserverRegisterationLock unlock];
+    @finally
+    {
+        [__NSKeyValueObserverRegisterationLock unlock];
+    }
 }
 
 @end
@@ -987,13 +1047,12 @@ static CFMutableDictionaryRef _NSKeyValueGlobalObservationInfo = NULL;
 
 - (void)setObservationInfo:(void *)observationInfo
 {
-    static dispatch_once_t once;
+    static __CFOnceToken once;
     if (_NSKeyValueGlobalObservationInfo == NULL)
     {
-        dispatch_once(&once, 
-        ^{
+        CF_ONCE_BEGIN(once)
             _NSKeyValueGlobalObservationInfo = CFDictionaryCreateMutable(NULL, 0, NULL, &sNSCFDictionaryValueCallBacks);
-        });        
+        CF_ONCE_END(once);        
     }
     NSKeyValueObservationInfo *realInfoPtr = (NSKeyValueObservationInfo *)observationInfo;
     if (observationInfo == nil)
@@ -1160,16 +1219,13 @@ void _NSKVONotifyingEnableForInfoAndKey(NSKVONotifyingInfo *notifyingInfo, NSStr
                 {
                     NSKVONotifyingSetMethodImplementation(notifyingInfo, @selector(forwardInvocation:), (IMP)&NSKVOForwardInvocation, nil);
                     Class otherClass= notifyingInfo->_notifyingClass;
-                    const char *methodName = sel_getName(selector);
-                    int nameLength = strlen(methodName);
-                    const char *prefix = kOriginalImplementationMethodNamePrefix;
-                    char buffer[29] = {0};
-                    strlcpy(buffer, prefix, nameLength+strlen(prefix));
-                    strlcat(buffer, methodName, nameLength+strlen(prefix));
-                    SEL newForwardingSelector = sel_registerName(buffer);
+                    SEL newForwardingSelector = NSKVOOriginalImplementationSelector(selector);
                     IMP originalIMP = method_getImplementation(m);
                     const char *originalTypeEncoding = method_getTypeEncoding(m);
                     class_addMethod(otherClass, newForwardingSelector, originalIMP, originalTypeEncoding);
+                    // The setter itself must be forwarded too, or calling it runs the original and notifies nobody.
+                    // NSKVOForwardInvocation finds the key by the selector it was called for.
+                    NSKVONotifyingSetMethodImplementation(notifyingInfo, selector, (IMP)&_objc_msgForward, key);
                 }
 				else
 	                NSKVONotifyingSetMethodImplementation(notifyingInfo, selector, replacementSetter, key);
@@ -1221,12 +1277,7 @@ static void NSKVOForwardInvocation(id self, SEL _cmd, NSInvocation *invocation)
     if (key != nil)
     {
         [self willChangeValueForKey:key];
-        const char *methodName = sel_getName(selector);
-        int nameLength = strlen(methodName);
-        char buffer[29] = {0};
-        strlcpy(buffer, kOriginalImplementationMethodNamePrefix, nameLength+strlen(kOriginalImplementationMethodNamePrefix));
-        strlcat(buffer, methodName, nameLength+strlen(kOriginalImplementationMethodNamePrefix));
-        SEL newForwardingSelector = sel_registerName(buffer);
+        SEL newForwardingSelector = NSKVOOriginalImplementationSelector(selector);
         [invocation setSelector:newForwardingSelector];
         [invocation invoke];
         [self didChangeValueForKey:key];
@@ -1242,7 +1293,7 @@ static void NSKVOForwardInvocation(id self, SEL _cmd, NSInvocation *invocation)
             .super_class = class_getSuperclass(object_getClass(self))
 #endif
         };
-        ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, _cmd);
+        ((void (*)(struct objc_super *, SEL, NSInvocation *))objc_msgSendSuper)(&super, _cmd, invocation);
     }
 }
 
@@ -1642,8 +1693,11 @@ BOOL _NSKeyValuePopPendingNotificationPerThread(NSObject *observable, NSString *
             }
             else
             {
+                // Removing the entry releases the array's reference; when that is the last one the entry is freed, so
+                // read the count first.
+                BOOL freedByRemoval = pendingNotification->retainCount <= 1;
                 CFArrayRemoveValueAtIndex(result->pendingNotifications, cursor);
-                if (pendingNotification->retainCount == 0)
+                if (freedByRemoval)
                 {
                     continue;
                 }

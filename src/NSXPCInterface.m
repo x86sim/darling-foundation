@@ -1,4 +1,5 @@
 #import <Foundation/NSXPCInterface.h>
+#include "CFOnce.h"
 #import <Foundation/NSString.h>
 #import <Foundation/NSMethodSignature.h>
 #import <Foundation/NSNull.h>
@@ -152,12 +153,12 @@ extern const char* _protocol_getMethodTypeEncoding(Protocol* proto, SEL sel, BOO
     methods = protocol_copyMethodDescriptionList(_protocol, YES, YES, &count);
 
     for (unsigned int i = 0; i < count; ++i) {
-        @autoreleasepool {
+        NS_AUTORELEASEPOOL_BEGIN
             _methods[NSStringFromSelector(methods[i].name)] = [[[_NSXPCInterfaceMethodInfo alloc] initWithProtocol: _protocol selector: methods[i].name] autorelease];
             if (!_methods[NSStringFromSelector(methods[i].name)]) {
                 [NSException raise: NSInternalInconsistencyException format: @"Failed to populate method information for %s (this should be impossible)", sel_getName(methods[i].name)];
             }
-        }
+        NS_AUTORELEASEPOOL_END
     }
 
     free(methods);
@@ -166,12 +167,12 @@ extern const char* _protocol_getMethodTypeEncoding(Protocol* proto, SEL sel, BOO
     methods = protocol_copyMethodDescriptionList(_protocol, NO, YES, &count);
 
     for (unsigned int i = 0; i < count; ++i) {
-        @autoreleasepool {
+        NS_AUTORELEASEPOOL_BEGIN
             _methods[NSStringFromSelector(methods[i].name)] = [[[_NSXPCInterfaceMethodInfo alloc] initWithProtocol: _protocol selector: methods[i].name] autorelease];
             if (!_methods[NSStringFromSelector(methods[i].name)]) {
                 [NSException raise: NSInternalInconsistencyException format: @"Failed to populate method information for %s (this should be impossible)", sel_getName(methods[i].name)];
             }
-        }
+        NS_AUTORELEASEPOOL_END
     }
 
     free(methods);
@@ -195,14 +196,22 @@ extern const char* _protocol_getMethodTypeEncoding(Protocol* proto, SEL sel, BOO
         _methods = [NSMutableDictionary new];
         [self _populateMethodInfo];
 
-        _distantObjectClass = NSClassFromString(className);
-        if (_distantObjectClass == nil) {
-            _distantObjectClass = objc_allocateClassPair(
-                [_NSXPCDistantObject class],
-                [className UTF8String],
-                0
-            );
-            objc_registerClassPair(_distantObjectClass);
+        // The class is shared by every interface of this protocol, so the find-or-create step is serialized across
+        // interfaces: two threads creating interfaces for the same protocol must not both try to register the class.
+        @synchronized([NSXPCInterface class]) {
+            _distantObjectClass = NSClassFromString(className);
+            if (_distantObjectClass == nil) {
+                _distantObjectClass = objc_allocateClassPair(
+                    [_NSXPCDistantObject class],
+                    [className UTF8String],
+                    0
+                );
+                if (_distantObjectClass == nil) {
+                    _protocol = nil;   // leave the interface unset so a later -setProtocol: with the same protocol retries
+                    [NSException raise: NSInternalInconsistencyException format: @"Failed to create the proxy class %@", className];
+                }
+                objc_registerClassPair(_distantObjectClass);
+            }
         }
     }
 }

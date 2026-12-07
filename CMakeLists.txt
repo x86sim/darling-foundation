@@ -32,6 +32,19 @@ add_definitions(
 set(foundation_sources
 	src/_DebugUtils.m
 	src/NSAppleScript.m
+	src/NSStringCompletions.m
+	src/NSDataCompletions.m
+	src/NSKeyValueCodingValidation.m
+	src/NSObjectScriptKeyValueCoding.m
+	src/NSNumberFormatterSettings.m
+	src/NSBundleLocalizationCompletions.m
+	src/NSUndoProgressCompletions.m
+	src/NSURLXMLCompletions.m
+	src/NSDateStringCompletions.m
+	src/NSXPCActivationCompletions.m
+	src/NSObjectLegacyCompletions.m
+	src/NSAppleEventDescriptorValues.m
+	src/NSMiscSmallCompletions.m
 	src/NSAddressCheckingResult.m
 	src/NSAffineTransform.m
 	src/NSAggregateExpression.m
@@ -216,7 +229,7 @@ set(foundation_sources
 	src/NSUserDefaults.m
 	src/NSURLComponents.m
 	src/NSURLError.m
-	# src/NSURLHandle.m # deprecated since 10.4, from GNUstep
+	src/NSURLHandle.m
 	src/NSStreamConstants.m
 	src/NSURL.m
 	src/NSUUID.m
@@ -290,6 +303,16 @@ set(foundation_sources
 	src/NSUnitDimensions.m
 	src/NSDeprecatedKeyValueCoding.m
 	src/NSCFType.m
+	src/NSOrderedCollectionChange.m
+	src/NSOrderedCollectionDifference.m
+	src/NSOrderedCollectionDiffing.m
+	src/NSMorphology.m
+	src/NSMorphologyPronoun.m
+	src/NSInflectionRule.m
+	src/NSTermOfAddress.m
+	src/NSListFormatter.m
+	src/NSRelativeDateTimeFormatter.m
+	src/NSPersonNameComponentsFormatter.m
 )
 
 # Includes ObjC headers -> must be compiled as ObjC
@@ -328,6 +351,46 @@ add_separated_framework(Foundation
 	LINK_FLAGS " -Wl,-reexport_library,${CMAKE_BINARY_DIR}/src/external/corefoundation/CoreFoundation \
 				-Wl,-reexport_library,${CMAKE_BINARY_DIR}/src/external/objc4/runtime/libobjc.A.dylib"
 )
+
+# The ppc slice (opt-in, see cmake/darling_ppc.cmake): the same sources, built with the GCC cross toolchain, from a copy
+# without the annotations clang accepts and GCC does not (as for CoreFoundation, whose copy of the tree provides the headers)
+if (DARLING_PPC)
+	set(fnd_ppc_mirror "${CMAKE_CURRENT_BINARY_DIR}/ppc-mirror/foundation")
+	set(cf_ppc_mirror_dir "${CMAKE_BINARY_DIR}/src/external/corefoundation/ppc-mirror")
+	set(foundation_ppc_sources "")
+	foreach (source IN LISTS foundation_sources)
+		# NSXPC* (XPC connections between processes) did not exist on Mac OS X 10.5
+		if (NOT source MATCHES "^/" AND NOT source MATCHES "\\.S$" AND NOT source MATCHES "NSXPC")
+			list(APPEND foundation_ppc_sources "${fnd_ppc_mirror}/${source}")
+		endif ()
+	endforeach ()
+	list(REMOVE_DUPLICATES foundation_ppc_sources)
+	darling_ppc_mirror(foundation_ppc_mirror_target "${CMAKE_CURRENT_SOURCE_DIR}" "${fnd_ppc_mirror}" BYPRODUCTS ${foundation_ppc_sources})
+	darling_ppc_library(Foundation
+		SOURCES ${foundation_ppc_sources}
+		COMPILE_DEPENDS "${fnd_ppc_mirror}.stamp" "${cf_ppc_mirror_dir}/corefoundation.stamp"
+		DEFINITIONS -DNSBUILDINGFOUNDATION=1 -DINCLUDE_OBJC -DDEPLOYMENT_TARGET_MACOSX=1 -D__CONSTANT_CFSTRINGS__=1
+			-D__CONSTANT_STRINGS__=1 -DOBJC_OLD_DISPATCH_PROTOTYPES=1
+		INCLUDE_DIRECTORIES
+			"${cf_ppc_mirror_dir}/corefoundation" "${cf_ppc_mirror_dir}/corefoundation/include"
+			"${fnd_ppc_mirror}/include" "${fnd_ppc_mirror}/include/Foundation" "${fnd_ppc_mirror}/src"
+			"${fnd_ppc_mirror}/internal_include"
+		COMPILE_OPTIONS
+			-x objective-c -fnext-runtime -fobjc-exceptions -fconstant-cfstrings
+			-include "${cf_ppc_mirror_dir}/corefoundation/CoreFoundation_Prefix.h"
+			-include "${cf_ppc_mirror_dir}/corefoundation/macros.h"
+		OUTPUT_NAME Foundation
+		INSTALL_NAME /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+		# what the other slices link, so that it is loaded with Foundation (not CFNetwork: SystemConfiguration has no ppc build)
+		LIBRARIES system xml2
+		REEXPORT CoreFoundation objc
+		STATIC_LIBGCC
+		ALLOW_UNDEFINED)
+	add_dependencies(Foundation_ppc foundation_ppc_mirror_target cf_ppc_mirror)
+	# the ppc slice goes into the framework's fat file once the other slices have been joined
+	darling_ppc_merge(Foundation Foundation)
+	add_dependencies(Foundation_ppc_merge Foundation_lipo)
+endif ()
 
 # if (TARGET_i386)
 # set_property(

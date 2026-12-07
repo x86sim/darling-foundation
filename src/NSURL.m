@@ -81,6 +81,13 @@ OBJC_PROTOCOL_IMPL_PUSH
         [NSException raise:NSInvalidArgumentException format:@"path cannot be nil"];
         return nil;
     }
+    // macOS returns nil for an empty path, as -initFileURLWithPath:isDirectory: does, rather than raising from
+    // the file system check below (tests/file-url-empty-path.m).
+    if ([path length] == 0)
+    {
+        [self release];
+        return nil;
+    }
     BOOL isDir = NO;
     [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
     
@@ -427,6 +434,11 @@ OBJC_PROTOCOL_IMPL_PUSH
             base = [coder decodeObject];
         }
         relative = [coder decodeObject];
+    }
+    if (![relative isKindOfClass:[NSString class]] || (base != nil && ![base isKindOfClass:[NSURL class]]))
+    {
+        [self release];
+        return nil;
     }
     return [self initWithString:relative relativeToURL:base];
 }

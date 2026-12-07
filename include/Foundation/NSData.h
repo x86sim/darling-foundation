@@ -70,7 +70,9 @@ typedef NS_OPTIONS(NSUInteger, NSDataBase64DecodingOptions) {
 - (NSRange)rangeOfData:(NSData *)dataToFind options:(NSDataSearchOptions)mask range:(NSRange)searchRange NS_AVAILABLE(10_6, 4_0);
 
 #if NS_BLOCKS_AVAILABLE
+#if __BLOCKS__
 - (void) enumerateByteRangesUsingBlock:(void (^)(const void *bytes, NSRange byteRange, BOOL *stop))block;
+#endif /* __BLOCKS__ */
 #endif
 
 @end
@@ -179,4 +181,17 @@ typedef struct {
     uint8_t _private[32];
     NSPurgeableDataStorage *_dataStorage;
 }
+@end
+
+@interface NSData (NSDataDeallocatorAndBase64Encoding)
+#if __BLOCKS__
+- (instancetype)initWithBytesNoCopy:(void *)bytes length:(NSUInteger)length deallocator:(void (^)(void *bytes, NSUInteger length))deallocator;
+#endif /* __BLOCKS__ */
+- (NSString *)base64Encoding;
+- (instancetype)initWithBase64Encoding:(NSString *)base64String;
+@end
+
+@interface NSMutableData (NSMutableDataCompression)
+- (BOOL)compressUsingAlgorithm:(NSDataCompressionAlgorithm)algorithm error:(NSError **)error;
+- (BOOL)decompressUsingAlgorithm:(NSDataCompressionAlgorithm)algorithm error:(NSError **)error;
 @end

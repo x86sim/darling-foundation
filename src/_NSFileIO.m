@@ -15,9 +15,9 @@
 #import <Foundation/NSMutableDictionary.h>
 #import <fcntl.h>
 #import <errno.h>
+#import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
-#import <libkern/OSAtomic.h>
 #import <stdio.h>
 #import <sys/mman.h>
 #import <sys/stat.h>
@@ -40,7 +40,7 @@ void *_NSReadBytesFromFile(NSString *path, NSDataReadingOptions readOptionsMask,
         if (err != NULL)
         {
             *err = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadInvalidFileNameError
-                                   userInfo:@{NSFilePathErrorKey: path ?: @""}];
+                                   userInfo:[NSDictionary dictionaryWithObjects:(id[]){ path ?: @"" } forKeys:(id[]){ NSFilePathErrorKey } count:1]];
         }
         return NULL;
     }
@@ -188,7 +188,7 @@ BOOL _NSWriteBytesToFile(NSData *data, id pathOrURL, NSDataWritingOptions option
             if (errorPtr != NULL)
             {
                 *errorPtr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnsupportedSchemeError
-                    userInfo:@{ NSURLErrorKey: pathOrURL }];
+                    userInfo:[NSDictionary dictionaryWithObjects:(id[]){ pathOrURL } forKeys:(id[]){ NSURLErrorKey } count:1]];
             }
             return NO;
         }
@@ -196,14 +196,8 @@ BOOL _NSWriteBytesToFile(NSData *data, id pathOrURL, NSDataWritingOptions option
     }
     NSString *dest = pathOrURL;
     BOOL atomic = (options & NSDataWritingAtomic) != 0;
-    if (atomic)
-    {
-        static int atomicId = 0;
-        atomicId = OSAtomicIncrement32(&atomicId);
-        pathOrURL = [pathOrURL stringByAppendingFormat:@".tmp%d", atomicId];
-    }
     int fd = -1;
-    const char *path = [pathOrURL fileSystemRepresentation];
+    const char *path = NULL;
     BOOL withoutOverwriting = (options & NSDataWritingWithoutOverwriting) != 0;
     if (withoutOverwriting)
     {
@@ -219,9 +213,32 @@ BOOL _NSWriteBytesToFile(NSData *data, id pathOrURL, NSDataWritingOptions option
             return NO;
         }
     }
-    // A file is created exclusively when it must not overwrite anything (also when the destination is
-    // a dangling link).
-    fd = open(path, O_WRONLY | O_CREAT | (withoutOverwriting ? O_EXCL : O_TRUNC), 0644);
+    if (atomic)
+    {
+        // The auxiliary file gets an unpredictable name next to the destination and is created exclusively,
+        // so it can neither be an existing file or link (another process's auxiliary file included) nor be
+        // guessed by a process that wants to plant one (the way mkstemp() creates its files). Its name has a
+        // fixed length, not derived from the destination's, so every destination name up to NAME_MAX can be
+        // written atomically.
+        NSString *directory = [dest stringByDeletingLastPathComponent];
+        for (int attempt = 0; attempt < 16; attempt++)
+        {
+            pathOrURL = [directory stringByAppendingPathComponent:[NSString stringWithFormat:@".dat%08x.tmp", arc4random()]];
+            path = [pathOrURL fileSystemRepresentation];
+            fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+            if (fd != -1 || errno != EEXIST)
+            {
+                break;
+            }
+        }
+    }
+    else
+    {
+        path = [pathOrURL fileSystemRepresentation];
+        // A file is created exclusively when it must not overwrite anything (also when the destination is
+        // a dangling link).
+        fd = open(path, O_WRONLY | O_CREAT | (withoutOverwriting ? O_EXCL : O_TRUNC), 0644);
+    }
     if (fd == -1)
     {
         if (errorPtr != NULL)
@@ -233,7 +250,7 @@ BOOL _NSWriteBytesToFile(NSData *data, id pathOrURL, NSDataWritingOptions option
             // macOS 10.14.4 and 26.7.3 (tier 2). Test: tests/nsfilemanager-cocoa-errors.m,
             // "atomic write into an unwritable folder carries the Folder variant".
             NSDictionary *extra = (atomic && (openErrno == ENOENT || openErrno == EACCES))
-                ? @{ @"NSUserStringVariant": @"Folder" } : nil;
+                ? [NSDictionary dictionaryWithObjects:(id[]){ @"Folder" } forKeys:(id[]){ @"NSUserStringVariant" } count:1] : nil;
             *errorPtr = _NSFileErrorWithErrno(openErrno, dest, NO, extra);
         }
         return NO;

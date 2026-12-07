@@ -95,8 +95,12 @@ enum {
 @interface NSProcessInfo (NSProcessInfoActivityGeneration)
 - (id<NSObject>)beginActivityWithOptions:(NSActivityOptions)options reason:(NSString *)reason;
 - (void)endActivity:(id<NSObject>)activity;
+#if __BLOCKS__
 - (void)performActivityWithOptions:(NSActivityOptions)options reason:(NSString *)reason usingBlock:(void (^)(void))block;
+#endif /* __BLOCKS__ */
+#if __BLOCKS__
 - (void)performExpiringActivityWithReason:(NSString *)reason usingBlock:(void (^)(BOOL expired))block;
+#endif /* __BLOCKS__ */
 @end
 
 #ifdef DARLING
@@ -105,3 +109,9 @@ FOUNDATION_EXPORT void __NSInitializeProcess(int argc,const char *argv[]);
 
 FOUNDATION_EXPORT NSNotificationName const NSProcessInfoThermalStateDidChangeNotification;
 FOUNDATION_EXPORT NSString *const NSProcessInfoPowerStateDidChangeNotification;
+
+@interface NSProcessInfo (NSProcessInfoUserInformation)
+- (NSString *)userName;
+- (NSString *)fullUserName;
+- (BOOL)isiOSAppOnVision;
+@end
