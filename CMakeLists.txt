@@ -155,6 +155,7 @@ set(foundation_sources
 	src/NSObject+NSComparisonMethods.m
 	src/NSObject+NSScriptClassDescription.m
 	src/NSOperation.m
+	src/NSOpaqueStringConstants.m
 	src/NSOrthographyCheckingResult.m
 	src/NSOrthography.m
 	src/NSPathStore.m
@@ -381,11 +382,16 @@ if (DARLING_PPC)
 			-include "${cf_ppc_mirror_dir}/corefoundation/macros.h"
 		OUTPUT_NAME Foundation
 		INSTALL_NAME /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
-		# what the other slices link, so that it is loaded with Foundation (not CFNetwork: SystemConfiguration has no ppc build)
-		LIBRARIES system xml2
+		COMPATIBILITY_VERSION ${DYLIB_COMPAT_VERSION}
+		CURRENT_VERSION ${DYLIB_CURRENT_VERSION}
+		# the isa that constant strings of the fragile Objective-C runtime point at is the NSConstantString class itself
+		LINK_OPTIONS -alias .objc_class_name_NSConstantString __NSConstantStringClassReference
+		# what the other slices link; CFNetwork is circular with Foundation (it links the finished Foundation), so Foundation
+		# links its first pass, as the other slices do (NSNetServices.m calls CFNetServiceBrowserCreate)
+		LIBRARIES system xml2 icucore
+		FIRSTPASS_SIBLINGS CFNetwork
 		REEXPORT CoreFoundation objc
-		STATIC_LIBGCC
-		ALLOW_UNDEFINED)
+		STATIC_LIBGCC)
 	add_dependencies(Foundation_ppc foundation_ppc_mirror_target cf_ppc_mirror)
 	# the ppc slice goes into the framework's fat file once the other slices have been joined
 	darling_ppc_merge(Foundation Foundation)
@@ -400,7 +406,8 @@ endif ()
 if (TARGET_i386)
 set_property(
 	TARGET Foundation_i386 APPEND_STRING PROPERTY
-	LINK_FLAGS " -Wl,-reexported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/reexport_coreautolayout_i386.exp"
+	LINK_FLAGS " -Wl,-reexported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/reexport_coreautolayout_i386.exp \
+		-Wl,-alias,.objc_class_name_NSConstantString,__NSConstantStringClassReference"
 )
 # A change to the list relinks Foundation.
 set_property(TARGET Foundation_i386 APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/reexport_coreautolayout_i386.exp)
