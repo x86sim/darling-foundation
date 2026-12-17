@@ -25,7 +25,6 @@ typedef struct {
     id object;
     SEL selector;
     id argument;
-    CFRunLoopTimerRef timer;
     NSArray<NSRunLoopMode> *modes;
     int retainCount;
     NSMutableArray<NSTimer*> *allTimers;
@@ -45,9 +44,6 @@ static void NSDelayedPerformerRelease(const void *info)
         [performer->modes release];
         [performer->object release];
         [performer->argument release];
-        @synchronized(performer->allTimers) {
-            [performer->allTimers removeObject: (NSTimer*)performer->timer];
-        }
         [performer->allTimers release];
         free(performer);
     }
@@ -56,6 +52,59 @@ static void NSDelayedPerformerRelease(const void *info)
 static CFStringRef NSDelayedPerformerCopyDescription(const void *info)
 {
     return CFSTR("NSDelayedPerformer");
+}
+
+// What the performers to cancel are matched by: the target, and as asked also the selector and the argument, which is
+// compared by pointer or, with matchArgumentByEquality, also with -isEqual:. A function and a record rather than a block: the
+// PowerPC slice of this file is built by a compiler that has no blocks.
+typedef struct {
+    id target;
+    SEL selector;
+    id argument;
+    BOOL matchSelector;
+    BOOL matchArgumentByEquality;
+    BOOL matchArgument;
+} NSDelayedPerformerMatch;
+
+static BOOL NSDelayedPerformerMatches(const NSDelayedPerformerMatch *m, NSDelayedPerformer *performer)
+{
+    if (performer->object != m->target)
+        return NO;
+    if (m->matchSelector && performer->selector != m->selector)
+        return NO;
+    if (m->matchArgument)
+    {
+        if (performer->argument != m->argument && !(m->matchArgumentByEquality && [performer->argument isEqual:m->argument]))
+            return NO;
+    }
+    return YES;
+}
+
+// Removes the timers in `list` whose performer satisfies `match`, then invalidates them. The match may call -isEqual: under
+// the lock; that is fine because the list belongs to one thread's run loop. Invalidation drops the last reference to the
+// performer, whose target may run arbitrary -dealloc code, so it happens outside the lock.
+static void NSDelayedPerformerCancel(NSMutableArray *list, const NSDelayedPerformerMatch *match)
+{
+    NSMutableArray *cancelled = nil;
+    @synchronized(list) {
+        for (NSUInteger i = [list count]; i > 0; i--)
+        {
+            CFRunLoopTimerRef timer = (CFRunLoopTimerRef)[list objectAtIndex:i - 1];
+            CFRunLoopTimerContext ctx;
+            CFRunLoopTimerGetContext(timer, &ctx);
+            NSDelayedPerformer *performer = (NSDelayedPerformer *)ctx.info;
+            if (performer != NULL && NSDelayedPerformerMatches(match, performer))
+            {
+                if (cancelled == nil)
+                    cancelled = [[NSMutableArray alloc] init];
+                [cancelled addObject:(id)timer];
+                [list removeObjectAtIndex:i - 1];
+            }
+        }
+    }
+    for (id timer in cancelled)
+        CFRunLoopTimerInvalidate((CFRunLoopTimerRef)timer);
+    [cancelled release];
 }
 
 @interface _NSRunLoopInfo : NSObject
@@ -416,19 +465,21 @@ static CFTypeRef NSRunLoopProvider(CFRunLoopRef rl)
 
 @implementation NSObject (NSDelayedPerforming)
 
+// A request fires once. It leaves its run loop's list and is invalidated before the selector runs, so a selector that
+// reschedules or cancels itself behaves. CF holds a reference to `info` for the duration of the callout.
 static void __NSFireDelayedPerform(CFRunLoopTimerRef timer, void *info)
 {
     NSDelayedPerformer *performer = (NSDelayedPerformer *)info;
+    NSMutableArray *list = performer->allTimers;
+    @synchronized(list) {
+        NSUInteger idx = [list indexOfObjectIdenticalTo:(id)timer];
+        if (idx != NSNotFound)
+            [list removeObjectAtIndex:idx];
+    }
+    CFRunLoopTimerInvalidate(timer);
     NS_AUTORELEASEPOOL_BEGIN
         [performer->object performSelector:performer->selector withObject:performer->argument];
     NS_AUTORELEASEPOOL_END
-    NSRunLoop *rl = [NSRunLoop currentRunLoop];
-    @synchronized(rl->_perft) {
-        for (NSString *mode in performer->modes)
-        {
-            CFRunLoopRemoveTimer(CFRunLoopGetCurrent(), performer->timer, (CFStringRef)mode);
-        }
-    }
 }
 
 - (void) performSelector: (SEL) aSelector
@@ -455,17 +506,17 @@ static void __NSFireDelayedPerform(CFRunLoopTimerRef timer, void *info)
         &NSDelayedPerformerCopyDescription
     };
 
-    performer->timer= CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + delay, delay, 0, 0, &__NSFireDelayedPerform, &ctx);
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + delay, 0, 0, 0, &__NSFireDelayedPerform, &ctx);
 
     @synchronized(rl->_perft) {
-        [rl->_perft addObject:(id)performer->timer];
+        [rl->_perft addObject:(id)timer];
         for (NSString *mode in modes)
         {
-            CFRunLoopAddTimer(loop, performer->timer, (CFStringRef)mode);
+            CFRunLoopAddTimer(loop, timer, (CFStringRef)mode);
         }
     }
     NSDelayedPerformerRelease(performer);
-    CFRelease(performer->timer);
+    CFRelease(timer);
 }
 
 - (void)performSelector:(SEL)aSelector withObject:(id)anArgument afterDelay:(NSTimeInterval)delay
@@ -476,39 +527,15 @@ static void __NSFireDelayedPerform(CFRunLoopTimerRef timer, void *info)
 + (void)cancelPreviousPerformRequestsWithTarget:(id)aTarget selector:(SEL)aSelector object:(id)anArgument
 {
     NSRunLoop *rl = [NSRunLoop currentRunLoop];
-    @synchronized(rl->_perft) {
-        NSMutableArray *perfomerList = [rl->_perft copy];
-        for (id timer in perfomerList)
-        {
-            CFRunLoopTimerContext ctx;
-            CFRunLoopTimerGetContext((CFRunLoopTimerRef)timer, &ctx);
-            NSDelayedPerformer *performer = (NSDelayedPerformer *)ctx.info;
-            if (performer != NULL && performer->object == aTarget && performer->selector == aSelector && (performer->argument == anArgument || [performer->argument isEqual:anArgument]))
-            {
-                CFRunLoopTimerInvalidate((CFRunLoopTimerRef)timer);
-            }
-        }
-        [perfomerList release];
-    }
+    NSDelayedPerformerMatch match = { aTarget, aSelector, anArgument, YES, YES, YES };
+    NSDelayedPerformerCancel(rl->_perft, &match);
 }
 
 + (void)cancelPreviousPerformRequestsWithTarget:(id)aTarget
 {
     NSRunLoop *rl = [NSRunLoop currentRunLoop];
-    @synchronized(rl->_perft) {
-        NSMutableArray *perfomerList = [rl->_perft copy];
-        for (id timer in perfomerList)
-        {
-            CFRunLoopTimerContext ctx;
-            CFRunLoopTimerGetContext((CFRunLoopTimerRef)timer, &ctx);
-            NSDelayedPerformer *performer = (NSDelayedPerformer *)ctx.info;
-            if (performer != NULL && performer->object == aTarget)
-            {
-                CFRunLoopTimerInvalidate((CFRunLoopTimerRef)timer);
-            }
-        }
-        [perfomerList release];
-    }
+    NSDelayedPerformerMatch match = { aTarget, NULL, nil, NO, NO, NO };
+    NSDelayedPerformerCancel(rl->_perft, &match);
 }
 
 @end
@@ -540,55 +567,31 @@ static void __NSFireDelayedPerform(CFRunLoopTimerRef timer, void *info)
         .copyDescription = &NSDelayedPerformerCopyDescription
     };
 
-    performer->timer= CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent(), 0.0, 0, order, &__NSFireDelayedPerform, &ctx);
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent(), 0.0, 0, order, &__NSFireDelayedPerform, &ctx);
 
     @synchronized(rl->_dperf) {
-        [rl->_dperf addObject:(id)performer->timer];
+        [rl->_dperf addObject:(id)timer];
         for (NSString *mode in modes)
         {
-            CFRunLoopAddTimer(loop, performer->timer, (CFStringRef)mode);
+            CFRunLoopAddTimer(loop, timer, (CFStringRef)mode);
         }
     }
     NSDelayedPerformerRelease(performer);
-    CFRelease(performer->timer);
+    CFRelease(timer);
 }
 
 - (void)cancelPerformSelector:(SEL)aSelector target:(id)target argument:(id)arg
 {
     NSRunLoop *rl = [NSRunLoop currentRunLoop];
-    @synchronized(rl->_dperf) {
-        NSMutableArray *perfomerList = [rl->_dperf copy];
-        for (id timer in perfomerList)
-        {
-            CFRunLoopTimerContext ctx;
-            CFRunLoopTimerGetContext((CFRunLoopTimerRef)timer, &ctx);
-            NSDelayedPerformer *performer = (NSDelayedPerformer *)ctx.info;
-            if (performer != NULL && performer->object == target && performer->selector == aSelector && performer->argument == arg)
-            {
-                CFRunLoopTimerInvalidate((CFRunLoopTimerRef)timer);
-            }
-        }
-        [perfomerList release];
-    }
+    NSDelayedPerformerMatch match = { target, aSelector, arg, YES, NO, YES };
+    NSDelayedPerformerCancel(rl->_dperf, &match);
 }
 
 - (void)cancelPerformSelectorsWithTarget:(id)target
 {
     NSRunLoop *rl = [NSRunLoop currentRunLoop];
-    @synchronized(rl->_dperf) {
-        NSMutableArray *perfomerList = [rl->_dperf copy];
-        for (id timer in perfomerList)
-        {
-            CFRunLoopTimerContext ctx;
-            CFRunLoopTimerGetContext((CFRunLoopTimerRef)timer, &ctx);
-            NSDelayedPerformer *performer = (NSDelayedPerformer *)ctx.info;
-            if (performer != NULL && performer->object == target)
-            {
-                CFRunLoopTimerInvalidate((CFRunLoopTimerRef)timer);
-            }
-        }
-        [perfomerList release];
-    }
+    NSDelayedPerformerMatch match = { target, NULL, nil, NO, NO, NO };
+    NSDelayedPerformerCancel(rl->_dperf, &match);
 }
 
 #if __BLOCKS__
