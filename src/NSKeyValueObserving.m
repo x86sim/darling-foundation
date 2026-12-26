@@ -674,33 +674,40 @@ static void NSKeyValueRaiseUnregistered(NSObject *receiver, NSObject *observer, 
     {
         NSKeyValueRaiseUnregistered(self, observer, property.keyPath, @"any");
     }
-    if (observance == nil)
+    @try
     {
-        for (NSKeyValueObservance *ob in observationInfo.observances)
+        if (observance == nil)
         {
-            if ([ob.property isEqual:property] && [ob.observer isEqual:observer])
+            for (NSKeyValueObservance *ob in observationInfo.observances)
             {
-                observance = ob;
-                break; // yeah, this really looks like we should just push it back into public removeObserver methods.
-                // maybe centralize the class reset to some other function. Leaving it like this until we can determine
-                // extent of changes required by implementing a more efficient caching/sharing strategy.
+                if ([ob.property isEqual:property] && [ob.observer isEqual:observer])
+                {
+                    observance = ob;
+                    break; // yeah, this really looks like we should just push it back into public removeObserver methods.
+                    // maybe centralize the class reset to some other function. Leaving it like this until we can determine
+                    // extent of changes required by implementing a more efficient caching/sharing strategy.
+                }
+            }
+        }
+        [observationInfo removeObservance:observance];
+        [property object:self didRemoveObservance:observance recurse:YES];
+        // release to match original allocation of NSKeyValueObservance object
+        [observance release];
+        if ([observationInfo observances].count == 0)
+        {
+            OSSpinLockLock(&_NSKeyValueObservationInfoSpinLock);
+            _NSKeyValueStoreObservationInfo(self, nil);
+            OSSpinLockUnlock(&_NSKeyValueObservationInfoSpinLock);
+            if (object_getClass(self) != containerClass.originalClass)
+            {
+                object_setClass(self, containerClass.originalClass);
             }
         }
     }
-    [observationInfo removeObservance:observance];
-    [property object:self didRemoveObservance:observance recurse:YES];
-    // release to match original allocation of NSKeyValueObservance object
-    [observance release];
-    if ([observationInfo observances].count == 0)
+    @finally
     {
-        if (object_getClass(self) != containerClass.originalClass)
-        {
-            _NSKeyValueStoreObservationInfo(self, nil);
-            [observationInfo release];
-            object_setClass(self, containerClass.originalClass);
-        }
+        [observationInfo release];
     }
-
 }
 
 - (void)removeObserver:(NSObject *)observer forKeyPath:(NSString *)keyPath context:(void *)context
@@ -1251,17 +1258,28 @@ void _NSKVONotifyingEnableForInfoAndKey(NSKVONotifyingInfo *notifyingInfo, NSStr
 
                 // Ensuring that the setValue:forKey: for the notifying object point to the correct
                 // method implementation
-                NSKeyValueSetter *notifyingSetter = [NSObject _createValueSetterWithContainerClassID:notifyingInfo->_notifyingClass key:key];
-                [notifyingSetter setMethod:class_getInstanceMethod(notifyingInfo->_notifyingClass, selector)];
+                OSSpinLockLock(&NSKVOLock);
+                NSKeyValueSetter *notifyingSetter = _NSKeyValueSetterForClassAndKeyLocked(notifyingInfo->_notifyingClass, key);
+                if ([notifyingSetter isKindOfClass:[NSKeyValueMethodSetter class]])
+                {
+                    [(NSKeyValueMethodSetter *)notifyingSetter setMethod:class_getInstanceMethod(notifyingInfo->_notifyingClass, selector)];
+                }
+                OSSpinLockUnlock(&NSKVOLock);
 
             }
         }
     }
     else if ([setter isKindOfClass:[NSKeyValueIvarSetter class]])
     {
-        NSKeyValueSetter *notifyingSetter = [NSObject _createValueSetterWithContainerClassID:notifyingInfo->_notifyingClass key:key];
-        [(NSKeyValueIvarSetter *)notifyingSetter makeNSKVONotifying];
+        OSSpinLockLock(&NSKVOLock);
+        NSKeyValueSetter *notifyingSetter = _NSKeyValueSetterForClassAndKeyLocked(notifyingInfo->_notifyingClass, key);
+        if ([notifyingSetter isKindOfClass:[NSKeyValueIvarSetter class]])
+        {
+            [(NSKeyValueIvarSetter *)notifyingSetter makeNSKVONotifying];
+        }
+        OSSpinLockUnlock(&NSKVOLock);
     }
+    [setter release];
     // id ret = _NSKeyValueMutableArrayGetterForIsaAndKey(notifyingInfo->_originalClass, key);
     // the above is not required for NSOperation. I don't think. There are 2 further calls (and associated chunks of NSKVONotifyintSetMethodImplementation) for sets and ordered sets.
 #warning observation in an array may not work without the above.
