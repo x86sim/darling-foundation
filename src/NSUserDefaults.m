@@ -210,6 +210,7 @@ static void initQueues() {
 
     CF_ONCE_BEGIN(once)
         domains = [[NSMutableDictionary alloc] initWithObjectsAndKeys: [self parseArguments], NSArgumentDomain, nil];
+        _CFPreferencesReplaceArguments((CFDictionaryRef) [domains objectForKey: NSArgumentDomain]);
     CF_ONCE_END(once);
     return domains;
 }
@@ -249,7 +250,7 @@ static void initQueues() {
     if (domainName == nil || [domainName length] == 0)
     {
         [NSException raise:NSInvalidArgumentException
-                    format:@"*** -[NSUserDefaults objectForKey:inDomain:]: domain name cannot be nil or empty"];
+                    format:@"objectForKey:inDomain: needs the name of a domain"];
     }
 
     if (key == nil)
@@ -626,6 +627,13 @@ static void initQueues() {
             for (NSString *key in values)
                 [domain setObject: [values objectForKey: key] forKeyedSubscript: key];
             [_volatileDomains setObject: domain forKeyedSubscript: domainName];
+            // CFPreferences finds these values too. Others also register defaults there, which only a replacement drops.
+            if ([domainName isEqualToString: NSArgumentDomain])
+                _CFPreferencesReplaceArguments((CFDictionaryRef) domain);
+            else if ([domainName isEqualToString: NSRegistrationDomain] && replacing)
+                _CFPreferencesReplaceRegisteredDefaults((CFDictionaryRef) domain);
+            else if ([domainName isEqualToString: NSRegistrationDomain])
+                _CFXPreferencesRegisterDefaultValues((CFDictionaryRef) values);
         }
         @finally {
             [domain release];
