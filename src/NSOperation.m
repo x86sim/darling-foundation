@@ -29,6 +29,7 @@
 #import "CFSortFunctions.h"
 #import "ForFoundationOnly.h"
 #import "NSArrayInternal.h"
+#import "NSProgressInternal.h"
 
 enum __NSOperationState {
     NSOperationStateReady,
@@ -176,6 +177,10 @@ static void NSOperationRemoveFinishedOperation(void *info)
 }
 #endif
 
+@interface NSOperationQueue (DarlingProgressHooks)
+- (void)_countOperationInProgress:(NSOperation *)operation;
+@end
+
 @implementation _NSOperationInternal
 
 @synthesize dependencies=_dependencies;
@@ -262,7 +267,7 @@ _completionBlock = nil;
     BOOL isReady = YES;
     for (NSOperation *oper in deps)
     {
-        if ([oper isCancelled] == NO && [oper isFinished] == NO)
+        if ([oper isFinished] == NO)
         {
             isReady = NO;
             break;
@@ -357,7 +362,7 @@ _completionBlock = nil;
     {
         [op willChangeValueForKey:@"dependencies"];
         [op willChangeValueForKey:@"isReady"];
-        BOOL depActive = (![operation isCancelled] && ![operation isFinished]);
+        BOOL depActive = ![operation isFinished];
         pthread_mutex_lock(&_NSOperationLock);
         if (_dependencies == nil)
         {
@@ -368,7 +373,7 @@ _completionBlock = nil;
             [_dependencies addObject:operation];
 
             _NSOperationInternal *depInternal = operation._internal;
-            if (depActive && depInternal != nil && depInternal->_state != NSOperationStateFinished && !depInternal->_cancelled)
+            if (depActive && depInternal != nil && depInternal->_state != NSOperationStateFinished)
             {
                 if (depInternal->_inverse_dependencies == nil)
                 {
@@ -432,6 +437,19 @@ _completionBlock = nil;
     }
 }
 
+// QUIRK: the progress of the queue counts an operation as soon as -main returns: waiters, observers of isFinished,
+// dependent operations and the completion block all see the new count. An operation cancelled before it ran is not
+// counted, and neither is one whose class has a -start of its own. Not documented. Evidence: black-box observation on
+// macOS 26.7.3 and 27.3 (tier 2). Test: tests/nsoperationqueue-progress-count.m
+- (void)_countInProgressOfQueue
+{
+    pthread_mutex_lock(&_NSOperationLock);
+    NSOperationQueue *queue = [_queue retain];
+    pthread_mutex_unlock(&_NSOperationLock);
+    [queue _countOperationInProgress:_operation];
+    [queue release];
+}
+
 - (void)start
 {
     NS_AUTORELEASEPOOL_BEGIN
@@ -441,6 +459,11 @@ _completionBlock = nil;
             if ([_operation isExecuting])
             {
                 [NSException raise:NSInvalidArgumentException format:@"Operation is already executing."];
+                return;
+            }
+
+            if ([_operation isFinished])
+            {
                 return;
             }
 
@@ -478,6 +501,7 @@ _completionBlock = nil;
                     [_operation didChangeValueForKey:@"isExecuting"];
                 }
                 [_operation main];
+                [self _countInProgressOfQueue];
             }
             @finally
             {
@@ -968,10 +992,6 @@ static char NSOperationNameKey;
 
 static char DarlingBarrierKey, DarlingBarrierOpKey, DarlingProgressKey;
 
-@interface NSOperationQueue (DarlingProgressHooks)
-- (void)_darlingProgressOperationFinished;
-@end
-
 @implementation NSOperationQueue
 
 // The value is stored and reported but not yet applied to scheduling.
@@ -1318,8 +1338,6 @@ NS_EXTRA_SYNTHESIZE_ASSIGN(NSOperationQueue, qualityOfService, _qualityOfService
     pthread_mutex_unlock(&NS_EXTRA(NSOperationQueue, self)->_queuelock);
     [self didChangeValueForKey:@"operations"];
     [self didChangeValueForKey:@"operationCount"];
-    if (removed && objc_getAssociatedObject(op, &DarlingBarrierOpKey) == nil)
-        [self _darlingProgressOperationFinished];
     [op release];
     [self _queueSchedulerRun];
     if (removed)
@@ -1866,7 +1884,7 @@ if (_block != nil)
 #endif /* __BLOCKS__ */
 
 // Documented (NSOperation.h): progress starts at totalUnitCount = 0 and does not report progress until
-// totalUnitCount is set; each completed user operation then adds 1 to completedUnitCount.
+// totalUnitCount is set; each completed user operation then adds 1 to completedUnitCount. Barrier blocks do not count.
 - (NSProgress *)progress
 {
     pthread_mutex_lock(&NS_EXTRA(NSOperationQueue, self)->_queuelock);
@@ -1881,11 +1899,11 @@ if (_block != nil)
     return [progress autorelease];
 }
 
-- (void)_darlingProgressOperationFinished
+- (void)_countOperationInProgress:(NSOperation *)operation
 {
     NSProgress *progress = objc_getAssociatedObject(self, &DarlingProgressKey);
-    if (progress != nil && [progress totalUnitCount] > 0)
-        [progress setCompletedUnitCount:[progress completedUnitCount] + 1];
+    if (progress != nil && [progress totalUnitCount] != 0 && objc_getAssociatedObject(operation, &DarlingBarrierOpKey) == nil)
+        [progress _addCompletedUnitCount:1];
 }
 
 @end
